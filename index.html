@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Fold Hologram: head tracking</title>
+<style>
+:root{--bg:#03060c;--ink:#d9f6ff;--dim:#7fa3b3;--acc:#35e0ff;--panel:rgba(8,16,26,.82);--line:rgba(120,220,255,.22)}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);overflow:hidden;
+  font:14px/1.35 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;-webkit-user-select:none;user-select:none}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+#stage{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);touch-action:none}
+#stage.rot{transform:translate(-50%,-50%) rotate(90deg)}
+#c{display:block;width:100%;height:100%}
+#fold{position:absolute;left:0;right:0;height:1px;background:var(--line);pointer-events:none}
+#msg{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;text-align:center;color:var(--dim);pointer-events:none}
+#ui{position:fixed;left:8px;right:8px;bottom:calc(8px + env(safe-area-inset-bottom));margin:auto;max-width:420px;padding:10px 12px;border-radius:14px;
+  background:var(--panel);border:1px solid var(--line);backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px)}
+#ui.off{display:none}
+.row{display:flex;align-items:center;gap:10px;margin:4px 0}
+.row label{flex:0 0 74px;color:var(--dim);font-size:12px}
+.row output{flex:0 0 40px;text-align:right;font-variant-numeric:tabular-nums;font-size:12px}
+input[type=range]{flex:1;min-width:0;accent-color:var(--acc);height:28px}
+.btns{display:flex;gap:6px;margin-top:6px}
+button{flex:1;min-height:36px;padding:0 8px;border-radius:10px;border:1px solid var(--line);background:rgba(53,224,255,.08);
+  color:var(--ink);font:inherit;font-size:13px}
+button[aria-pressed=true]{background:rgba(53,224,255,.28);border-color:var(--acc)}
+#hint{margin:0 0 4px;color:var(--dim);font-size:12px}
+#show{position:fixed;right:8px;bottom:calc(8px + env(safe-area-inset-bottom));width:40px;height:40px;flex:none;border-radius:50%;display:none;opacity:.55}
+#show.on{display:block}
+#cam{position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;pointer-events:none}
+#go{width:100%;min-height:44px;margin:2px 0 6px;background:rgba(53,224,255,.3);border-color:var(--acc);font-weight:600;font-size:15px}
+.row select{flex:1;min-width:0;height:32px;border-radius:8px;border:1px solid var(--line);background:#0a1622;color:var(--ink);font:inherit;font-size:13px}
+</style>
+</head>
+<body>
+<div id="stage"><canvas id="c"></canvas><div id="fold"></div></div>
+<video id="cam" playsinline muted autoplay></video>
+<div id="msg">Loading…</div>
+
+<div id="ui">
+  <button id="go" type="button">Start head tracking</button>
+  <p id="hint">Uses the front camera to follow your eyes. Video stays on this device. You can also drag to move the viewpoint.</p>
+  <div class="row"><label for="phi">Hinge angle</label><input id="phi" type="range" min="80" max="180" step="1"><output id="phiO"></output></div>
+  <div class="row"><label for="split">Fold line</label><input id="split" type="range" min="30" max="70" step="1" value="50"><output id="splitO"></output></div>
+  <div class="row"><label for="gain">Strength</label><input id="gain" type="range" min="40" max="200" step="5" value="100"><output id="gainO"></output></div>
+  <div class="row"><label for="camPos">Camera is</label><select id="camPos"><option value="top">on the upper half</option><option value="bottom">on the lower half</option></select></div>
+  <div class="btns">
+    <button id="shape" type="button">Shape</button>
+    <button id="sway" type="button" aria-pressed="true">Sway</button>
+    <button id="rot" type="button" aria-pressed="false">Rotate</button>
+    <button id="hide" type="button">Hide</button>
+  </div>
+</div>
+<button id="show" type="button" aria-label="Show controls">⚙</button>
+
+<script type="module">
+const $ = id => document.getElementById(id);
+const msg = $('msg'), stage = $('stage'), canvas = $('c'), foldEl = $('fold');
+let THREE;
+try {
+  THREE = await import('https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js');
+} catch (e) {
+  msg.textContent = 'Could not load the 3D library. Check your connection and reload.';
+  throw e;
+}
+
+const PX2CM = 2.54 / 160;               // CSS px to cm on a typical phone
+const reduce = matchMedia('(prefers-reduced-motion:reduce)').matches;
+const squarish = Math.min(innerWidth, innerHeight) / Math.max(innerWidth, innerHeight) > 0.7;
+const S = { phi: squarish ? 110 : 180, split: 0.5, rot: false, sway: !reduce, shape: 0, ax: 0, ay: 0, gain: 1, camPos: 'top', track: false };
+
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+} catch (e) {
+  msg.textContent = 'This browser could not start 3D graphics (WebGL).';
+  throw e;
+}
+renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
+renderer.setClearColor(0x03060c, 1);
+renderer.autoClear = false;
+const scene = new THREE.Scene();
+const cam = new THREE.PerspectiveCamera();
+cam.matrixAutoUpdate = false;
+msg.textContent = '';
+
+const V = (x, y, z) => new THREE.Vector3(x, y, z);
+let W, H, wcm, hA, hB, R;
+const nA = V(0, 1, 0), nB = V(), dirB = V(), bis = V(), U = V(), X = V(1, 0, 0);
+let world = null, holo = null, spinners = [];
+
+function lines(pts, color, opacity) {
+  const g = new THREE.BufferGeometry().setFromPoints(pts);
+  return new THREE.LineSegments(g, new THREE.LineBasicMaterial({ color, transparent: true, opacity }));
+}
+
+function rebuild() {
+  if (world) { scene.remove(world); world.traverse(o => { o.geometry?.dispose(); o.material?.dispose(); }); }
+  world = new THREE.Group(); scene.add(world); spinners = [];
+  const phi = S.phi * Math.PI / 180, s = Math.sin(phi), c = Math.cos(phi);
+  dirB.set(0, s, c); nB.set(0, -c, s);
+  bis.copy(nA).add(nB).normalize(); U.crossVectors(bis, X).normalize();
+  R = 0.17 * Math.min(wcm, hA + hB);
+  const flat = S.phi > 172;
+
+  // grids on the two screen planes
+  const g = wcm / 6, fl = [], wl = [];
+  for (let i = 0; i <= 6; i++) {
+    const x = -wcm / 2 + i * g;
+    fl.push(V(x, 0, 0), V(x, 0, hA));
+    wl.push(V(x, 0, 0), V(x, dirB.y * hB, dirB.z * hB));
+  }
+  for (let z = 0; z <= hA + 1e-6; z += g) fl.push(V(-wcm / 2, 0, z), V(wcm / 2, 0, z));
+  for (let u = 0; u <= hB + 1e-6; u += g) wl.push(V(-wcm / 2, dirB.y * u, dirB.z * u), V(wcm / 2, dirB.y * u, dirB.z * u));
+  world.add(lines(fl, 0x35e0ff, 0.16), lines(wl, 0x35e0ff, 0.16));
+
+  // flat screen: a box receding into the glass
+  if (flat) {
+    const bx = [], x0 = -wcm / 2, x1 = wcm / 2, z0 = -hB, z1 = hA, dep = 0.55 * wcm;
+    for (let k = 1; k <= 4; k++) {
+      const y = -dep * k / 4;
+      bx.push(V(x0, y, z0), V(x1, y, z0), V(x1, y, z0), V(x1, y, z1), V(x1, y, z1), V(x0, y, z1), V(x0, y, z1), V(x0, y, z0));
+    }
+    for (const [x, z] of [[x0, z0], [x1, z0], [x1, z1], [x0, z1]]) bx.push(V(x, 0, z), V(x, -dep, z));
+    world.add(lines(bx, 0x35e0ff, 0.3));
+  }
+
+  // stars behind the glass
+  const sp = [], sc = [], p = V();
+  let tries = 0;
+  while (sp.length < 450 * 3 && tries++ < 6000) {
+    p.set((Math.random() - 0.5) * wcm * 3.2, Math.random() * 30 - 14, Math.random() * 28 - 18);
+    if (!(p.y < -0.4 || p.dot(nB) < -0.4)) continue;
+    sp.push(p.x, p.y, p.z);
+    const b = 0.35 + Math.random() * 0.65; sc.push(b * 0.75, b * 0.95, b);
+  }
+  const sg = new THREE.BufferGeometry();
+  sg.setAttribute('position', new THREE.Float32BufferAttribute(sp, 3));
+  sg.setAttribute('color', new THREE.Float32BufferAttribute(sc, 3));
+  world.add(new THREE.Points(sg, new THREE.PointsMaterial({ size: 2 * renderer.getPixelRatio(), sizeAttenuation: false, vertexColors: true })));
+
+  // landing ring on the floor
+  const ring = new THREE.Mesh(new THREE.RingGeometry(R * 0.86, R * 0.95, 64),
+    new THREE.MeshBasicMaterial({ color: 0x35e0ff, transparent: true, opacity: 0.55, side: THREE.DoubleSide }));
+  ring.rotation.x = -Math.PI / 2;
+  ring.position.set(0, 0.02, bis.z * R * 1.6);
+  world.add(ring);
+
+  // the hologram
+  holo = new THREE.Group(); world.add(holo);
+  const glass = (col, op) => new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: op, side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending });
+  if (S.shape === 0) {            // crystal
+    const og = new THREE.OctahedronGeometry(R, 0); og.scale(0.72, 1.08, 0.72);
+    holo.add(new THREE.Mesh(og, glass(0x35e0ff, 0.2)));
+    holo.add(new THREE.LineSegments(new THREE.EdgesGeometry(og), new THREE.LineBasicMaterial({ color: 0xbff7ff })));
+    const core = new THREE.Mesh(new THREE.IcosahedronGeometry(R * 0.3, 0), new THREE.MeshNormalMaterial({ flatShading: true }));
+    core.userData.spin = V(0.9, -2.2, 0.4); holo.add(core); spinners.push(core);
+  } else if (S.shape === 1) {     // planet
+    const sgeo = new THREE.SphereGeometry(R * 0.68, 18, 12);
+    holo.add(new THREE.Mesh(new THREE.SphereGeometry(R * 0.66, 18, 12), new THREE.MeshBasicMaterial({ color: 0x051724 })));
+    holo.add(new THREE.LineSegments(new THREE.WireframeGeometry(sgeo), new THREE.LineBasicMaterial({ color: 0x35e0ff, transparent: true, opacity: 0.7 })));
+    const belt = new THREE.Mesh(new THREE.RingGeometry(R * 0.88, R * 1.22, 72), glass(0xffc46b, 0.5));
+    belt.rotation.x = -Math.PI / 2 + 0.35; holo.add(belt);
+    const orbit = new THREE.Group(); orbit.userData.spin = V(0, 1.6, 0);
+    const moon = new THREE.Mesh(new THREE.IcosahedronGeometry(R * 0.12, 1), new THREE.MeshNormalMaterial({ flatShading: true }));
+    moon.position.set(R * 1.05, R * 0.25, 0); orbit.add(moon); holo.add(orbit); spinners.push(orbit);
+  } else {                        // knot
+    const kg = new THREE.TorusKnotGeometry(R * 0.55, R * 0.17, 140, 14);
+    holo.add(new THREE.Mesh(kg, new THREE.MeshNormalMaterial({ flatShading: true })));
+  }
+  for (const [rx, rz, sp2] of [[1.1, 0.3, 0.8], [-0.5, 1.2, -0.6]]) {
+    const halo = new THREE.Mesh(new THREE.TorusGeometry(R * 1.18, R * 0.006, 6, 90), glass(0x9ff3ff, 0.55));
+    halo.rotation.set(rx, 0, rz); halo.userData.spin = V(0, sp2, sp2 * 0.5);
+    holo.add(halo); spinners.push(halo);
+  }
+}
+
+function layout() {
+  const vw = innerWidth, vh = innerHeight;
+  W = S.rot ? vh : vw; H = S.rot ? vw : vh;
+  stage.style.width = W + 'px'; stage.style.height = H + 'px';
+  stage.classList.toggle('rot', S.rot);
+  renderer.setSize(W, H, false);
+  wcm = W * PX2CM; hB = H * S.split * PX2CM; hA = H * (1 - S.split) * PX2CM;
+  foldEl.style.top = (S.split * 100) + '%';
+  foldEl.style.display = S.phi > 172 ? 'none' : 'block';
+  rebuild();
+}
+
+const phi = $('phi'), split = $('split'), swayB = $('sway'), rotB = $('rot');
+// off-axis projection for one screen rectangle, seen from the eye
+const eye = V(), vr = V(), vu = V(), vn = V(), va = V(), vb = V(), vc = V();
+function drawScreen(pa, pb, pc, x, y, w, h) {
+  vr.subVectors(pb, pa).normalize(); vu.subVectors(pc, pa).normalize(); vn.crossVectors(vr, vu).normalize();
+  va.subVectors(pa, eye); vb.subVectors(pb, eye); vc.subVectors(pc, eye);
+  const d = -va.dot(vn); if (d < 0.5 || h < 1) return;
+  const n = 0.5, k = n / d;
+  cam.projectionMatrix.makePerspective(vr.dot(va) * k, vr.dot(vb) * k, vu.dot(vc) * k, vu.dot(va) * k, n, 500);
+  cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
+  cam.matrix.makeBasis(vr, vu, vn).setPosition(eye);
+  cam.matrixWorld.copy(cam.matrix); cam.matrixWorldInverse.copy(cam.matrix).invert();
+  renderer.setViewport(x, y, w, h); renderer.setScissor(x, y, w, h);
+  renderer.render(scene, cam);
+}
+
+const pa = V(), pb = V(), pc = V();
+const dragEye = V(), faceEye = V(), camO = V(), camUp = V(), camN = V();
+let faceAt = -1e9, eyeInit = false;
+
+// ---- head tracking: front camera -> eye position in the scene (cm) ----
+const video = $('cam'), hint = $('hint'), go = $('go');
+const IPD = 6.3, DFOV = 78 * Math.PI / 180;   // eye spacing (cm), assumed diagonal field of view
+let detector = null, lastVT = -1;
+function onFace(kp, vw, vh) {
+  const a = kp[0], b = kp[1];                  // the two eyes, as fractions of the frame
+  const f = 0.5 * Math.hypot(vw, vh) / Math.tan(DFOV / 2);
+  const e = Math.hypot((a.x - b.x) * vw, (a.y - b.y) * vh); if (e < 2) return;
+  const z = IPD * f / e;
+  const pr = -(((a.x + b.x) / 2 - 0.5) * vw) / f * z * S.gain;   // viewer's right
+  const pu = -(((a.y + b.y) / 2 - 0.5) * vh) / f * z * S.gain;   // up the page
+  const sr = S.rot ? -pu : pr, su = S.rot ? pr : pu;
+  if (S.camPos === 'bottom') { camO.set(0, 0, hA / 2); camUp.set(0, 0, -1); camN.copy(nA); }
+  else { camO.copy(dirB).multiplyScalar(S.phi > 172 ? hB : hB / 2); camUp.copy(dirB); camN.copy(nB); }
+  faceEye.copy(camO).addScaledVector(X, sr).addScaledVector(camUp, su).addScaledVector(camN, z);
+  faceAt = performance.now();
+  hint.textContent = 'Tracking you at about ' + Math.round(z) + ' cm. Move your head, not the phone.';
+}
+function detect() {
+  if (!S.track || !detector) return;
+  if (video.readyState >= 2 && video.currentTime !== lastVT) {
+    lastVT = video.currentTime;
+    try {
+      const r = detector.detectForVideo(video, performance.now());
+      const d = r.detections && r.detections[0];
+      if (d && d.keypoints && d.keypoints.length >= 2) onFace(d.keypoints, video.videoWidth, video.videoHeight);
+      else if (performance.now() - faceAt > 900) hint.textContent = 'Looking for your face… make sure the front camera can see you.';
+    } catch (err) { console.warn(err); }
+  }
+  requestAnimationFrame(detect);
+}
+async function startTracking() {
+  go.disabled = true; go.textContent = 'Starting…';
+  try {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('nocam');
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } } });
+    video.srcObject = stream; await video.play();
+    hint.textContent = 'Loading the face tracker…';
+    const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.3.0';
+    const { FilesetResolver, FaceDetector } = await import(MP + '/vision_bundle.mjs');
+    const files = await FilesetResolver.forVisionTasks(MP + '/wasm');
+    const model = 'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite';
+    const make = delegate => FaceDetector.createFromOptions(files, { baseOptions: { modelAssetPath: model, delegate }, runningMode: 'VIDEO', minDetectionConfidence: 0.6 });
+    try { detector = await make('GPU'); } catch (_) { detector = await make('CPU'); }
+    S.track = true; setSway(false); go.style.display = 'none';
+    hint.textContent = 'Looking for your face…';
+    try { await navigator.wakeLock?.request('screen'); } catch (_) {}
+    detect();
+  } catch (err) {
+    console.warn(err);
+    go.disabled = false; go.textContent = 'Start head tracking';
+    hint.textContent = err.name === 'NotAllowedError' ? 'Camera access was blocked. Allow the camera for this site in Safari settings, then tap Start again.'
+      : (err.message === 'nocam' || !isSecureContext) ? 'The camera only works when this page is opened over https in a browser.'
+      : 'Head tracking could not start (' + (err.message || err.name) + '). Dragging still works.';
+  }
+}
+go.addEventListener('click', startTracking);
+let last = performance.now(), T = 0;
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 0.05); last = now; T += dt;
+  if (S.sway) { S.ax = 0.42 * Math.sin(T * 0.7); S.ay = 0.16 * Math.sin(T * 0.93 + 1); }
+  dragEye.copy(bis).addScaledVector(X, S.ax).addScaledVector(U, S.ay).normalize().multiplyScalar(32);
+  const seen = S.track && now - faceAt < 900;
+  if (seen) eye.lerp(faceEye, 1 - Math.exp(-dt * 14));
+  else eye.lerp(dragEye, eyeInit ? 1 - Math.exp(-dt * (S.track ? 3 : 30)) : 1);
+  eyeInit = true;
+  if (holo) {
+    holo.position.copy(bis).multiplyScalar(R * (1.6 + (reduce ? 0 : 0.07 * Math.sin(T * 1.6))));
+    if (!reduce) {
+      holo.rotation.y += dt * 0.6;
+      for (const o of spinners) { const s = o.userData.spin; o.rotation.x += s.x * dt; o.rotation.y += s.y * dt; o.rotation.z += s.z * dt; }
+    }
+  }
+  renderer.setScissorTest(false); renderer.clear(); renderer.setScissorTest(true);
+  const hBpx = Math.round(H * S.split), hApx = H - hBpx;
+  // wall: upper part of the page, hinged along its bottom edge
+  pa.set(-wcm / 2, 0, 0); pb.set(wcm / 2, 0, 0); pc.set(-wcm / 2, dirB.y * hB, dirB.z * hB);
+  drawScreen(pa, pb, pc, 0, hApx, W, hBpx);
+  // floor: lower part of the page, hinge along its top edge
+  pa.set(-wcm / 2, 0, hA); pb.set(wcm / 2, 0, hA); pc.set(-wcm / 2, 0, 0);
+  drawScreen(pa, pb, pc, 0, 0, W, hApx);
+  requestAnimationFrame(frame);
+}
+
+// controls
+
+function setSway(on) { S.sway = on; swayB.setAttribute('aria-pressed', on); }
+const labels = () => { $('phiO').textContent = S.phi > 172 ? 'flat' : S.phi + '°'; $('splitO').textContent = Math.round(S.split * 100) + '%'; };
+phi.value = S.phi; setSway(S.sway); labels();
+const gain = $('gain'); $('gainO').textContent = '100%';
+gain.addEventListener('input', () => { S.gain = +gain.value / 100; $('gainO').textContent = gain.value + '%'; });
+$('camPos').addEventListener('change', e => { S.camPos = e.target.value; });
+phi.addEventListener('input', () => { S.phi = +phi.value; labels(); layout(); });
+split.addEventListener('input', () => { S.split = +split.value / 100; labels(); layout(); });
+$('shape').addEventListener('click', () => { S.shape = (S.shape + 1) % 3; rebuild(); });
+swayB.addEventListener('click', () => setSway(!S.sway));
+rotB.addEventListener('click', () => { S.rot = !S.rot; rotB.setAttribute('aria-pressed', S.rot); layout(); });
+$('hide').addEventListener('click', () => { $('ui').classList.add('off'); $('show').classList.add('on'); });
+$('show').addEventListener('click', () => { $('ui').classList.remove('off'); $('show').classList.remove('on'); });
+
+let drag = null;
+stage.addEventListener('pointerdown', e => { drag = { x: e.clientX, y: e.clientY }; try { stage.setPointerCapture(e.pointerId); } catch (_) {} setSway(false); });
+stage.addEventListener('pointermove', e => {
+  if (!drag) return;
+  let dx = e.clientX - drag.x, dy = e.clientY - drag.y; drag.x = e.clientX; drag.y = e.clientY;
+  if (S.rot) [dx, dy] = [dy, -dx];
+  S.ax = Math.max(-0.9, Math.min(0.9, S.ax + dx / W * 1.8));
+  S.ay = Math.max(-0.9, Math.min(0.9, S.ay - dy / H * 1.8));
+});
+const end = () => { drag = null; };
+stage.addEventListener('pointerup', end); stage.addEventListener('pointercancel', end);
+addEventListener('resize', layout);
+
+layout();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
